@@ -11,6 +11,7 @@
 #endif
 #include <IOKit/IOService.h>
 #include <IOKit/IOCommandGate.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
@@ -3468,6 +3469,18 @@ void NVRMNVDAFramebuffer::free()
 // console that is not inside this GPU's own BARs (nvrm_proxy_decide).
 bool NVRMNVDAFramebuffer::proxyFind()
 {
+    int virt = 0;
+    PE_parse_boot_argn("nvfbvirtual", &virt, sizeof virt);
+    if (virt) {
+        fPxBase = 0;
+        fPxW    = 1920;
+        fPxH    = 1080;
+        fPxPitch = fPxW * 4;
+        fPxBytes = ((uint64_t)fPxPitch * fPxH + 0xfffull) & ~0xfffull;
+        FBLOG("proxy: synthetic sink active (%ux%u, pitch %u)", fPxW, fPxH, fPxPitch);
+        return true;
+    }
+
     int on = 0;
     PE_parse_boot_argn("nvfbigpu", &on, sizeof on);
     PE_Video v; nvu_zero(&v, sizeof v);
@@ -3513,11 +3526,22 @@ bool NVRMNVDAFramebuffer::proxyFind()
 }
 bool NVRMNVDAFramebuffer::proxyMap()
 {
-    unsigned c = 1; PE_parse_boot_argn("nvfbigpucache", &c, sizeof c);   // 1 write-combined (default), 2 uncached
-    IODeviceMemory *dm = IODeviceMemory::withRange((IOPhysicalAddress)fPxBase, (IOPhysicalLength)fPxBytes);
-    if (dm) { fPxMap = dm->map(c == 2 ? kIOMapInhibitCache : kIOMapWriteCombineCache); dm->release(); }
-    FBLOG("proxy: panel framebuffer mapped %s -> %s", c == 2 ? "uncached" : "write-combined", fPxMap ? "ok" : "FAILED");
-    return fPxMap != nullptr;
+    if (fPxBase == 0) {
+            IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, kIODirectionInOut, (IOByteCount)fPxBytes);
+            if (buf) {
+                fPxMap = buf->map();
+                buf->release(); // fPxMap retains the descriptor
+            }
+            FBLOG("proxy: synthetic RAM sink mapped -> %s", fPxMap ? "ok" : "FAILED");
+            return fPxMap != nullptr;
+        }
+
+        unsigned c = 1; PE_parse_boot_argn("nvfbigpucache", &c, sizeof c);   // 1 write-combined (default), 2 uncached
+        IODeviceMemory *dm = IODeviceMemory::withRange((IOPhysicalAddress)fPxBase, (IOPhysicalLength)fPxBytes);
+        if (dm) { fPxMap = dm->map(c == 2 ? kIOMapInhibitCache : kIOMapWriteCombineCache); dm->release(); }
+        FBLOG("proxy: panel framebuffer mapped %s -> %s", c == 2 ? "uncached" : "write-combined", fPxMap ? "ok" : "FAILED");
+        return fPxMap != nullptr;
 }
 
 IOReturn NVRMNVDAFramebuffer::enableController()
@@ -4962,6 +4986,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         struct NVRMVramRequest *r = (struct NVRMVramRequest *)param1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
         if (fProxy) {   // CPU-only scanout (phys 0): the accelerator copies each frame into kva
+            if (fPxBase == 0) return;
             if (!fPxMap && !proxyMap()) return kIOReturnNotReady;
             r->phys = 0; r->kva = (void *)fPxMap->getVirtualAddress(); r->handle = nullptr;
             r->actualSize = fPxBytes; r->width = fPxW; r->height = fPxH; r->pitch = fPxPitch;
